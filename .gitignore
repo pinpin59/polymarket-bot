@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+package-lock.json
+yarn.lock
+
+# IDE
+.idea
+
+# Build output
+dist/
+build/
+
+# Environment variables
+.env
+.env.local
+
+# Log files
+bot.log
+*.log
+logs/
+
+# Paper trading state
+paper-trading-state.json

@@ -1,0 +1,39 @@
+{
+  "name": "polymarket-discord-bot",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "nodemon index.js",
+    "pm2:start": "pm2 start ecosystem.config.js",
+    "pm2:stop": "pm2 stop polymarket-discord-bot",
+    "pm2:restart": "pm2 restart polymarket-discord-bot",
+    "pm2:reload": "pm2 reload polymarket-discord-bot",
+    "pm2:delete": "pm2 delete polymarket-discord-bot",
+    "pm2:logs": "pm2 logs polymarket-discord-bot",
+    "pm2:status": "pm2 status",
+    "update": "npm install && pm2 reload polymarket-discord-bot",
+    "logs:cleanup": "node scripts/cleanup-logs.js 24",
+    "logs:cleanup:weekly": "node scripts/cleanup-logs.js 168",
+    "logs:setup:pm2": "bash scripts/setup-pm2-logrotate.sh",
+    "logs:setup:cron": "bash scripts/setup-log-cleanup-cron.sh",
+    "logs:migrate": "bash scripts/migrate-logs-to-folder.sh"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@ethersproject/contracts": "^5.7.2",
+    "@ethersproject/providers": "^5.7.2",
+    "@ethersproject/wallet": "^5.7.2",
+    "@polymarket/clob-client": "^5.0.0",
+    "discord.js": "^14.24.2",
+    "dotenv": "^17.2.3",
+    "node-fetch": "^2.7.0"
+  },
+  "devDependencies": {
+    "nodemon": "^3.1.11"
+  }
+}
