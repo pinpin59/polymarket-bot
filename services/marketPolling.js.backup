@@ -1,551 +1,283 @@
 const fetch = require("node-fetch");
 const { logToFile } = require("../utils/logger");
 
-const MAX_SEEN_EVENTS = 100;
-const POLL_INTERVAL_MS = 2000; // 2 secondes pour réduire la latence
-const TRADE_FETCH_LIMIT = 50; // Réduit pour des réponses plus rapides
-const MIN_TRADE_AMOUNT_USD = 500; // Montant minimum en $ pour afficher un trade
-const MIN_PRICE = 0.05; // Prix minimum (5¢) - évite les arbitrages à 0.1¢
-const MAX_PRICE = 0.95; // Prix maximum (95¢) - évite les arbitrages à 99¢
-const activeMarkets = new Map();
+// CONFIGURATION PRO
+const POLL_INTERVAL = 2000; // 2 secondes pour tout scanner
+const MIN_USD = 1;
+const MIN_PRICE = 0.05; // Ignore en dessous de 5%
+const MAX_PRICE = 0.95; // Ignore au dessus de 95%
+const TRADE_LIMIT = 100;
+const monitors = new Map();
 
-class MarketState {
-  constructor(channel, conditionIds, pollInterval = POLL_INTERVAL_MS) {
-    this.channel = channel;
-    this.conditionIds = Array.isArray(conditionIds)
-      ? conditionIds
-      : [conditionIds];
-    this.pollInterval = pollInterval;
-    this.pollTimeout = null;
-    this.seenTxHashes = new Set();
-    this.isInitialized = false;
-    this.lastMarketData = null; // Peut être un array de markets
-    this.lastPollTime = Date.now();
-  }
+async function startMarketPolling(channel, input) {
+  const callStack = new Error().stack;
+  logToFile("DEBUG", "🔍 startMarketPolling appelée", {
+    channelId: channel.id,
+    hasMonitor: monitors.has(channel.id),
+    input,
+    stack: callStack.split("\n").slice(1, 4).join("\n"),
+  });
 
-  addSeenTx(txHash) {
-    this.seenTxHashes.add(txHash);
-    if (this.seenTxHashes.size > MAX_SEEN_EVENTS) {
-      const toDelete = this.seenTxHashes.size - MAX_SEEN_EVENTS;
-      const iterator = this.seenTxHashes.values();
-      for (let i = 0; i < toDelete; i++) {
-        this.seenTxHashes.delete(iterator.next().value);
-      }
-    }
-  }
+  if (monitors.has(channel.id)) return channel.send("⚠️ Déjà en cours.");
 
-  hasSeenTx(txHash) {
-    return this.seenTxHashes.has(txHash);
-  }
-
-  clearTimeout() {
-    if (this.pollTimeout) {
-      clearTimeout(this.pollTimeout);
-      this.pollTimeout = null;
-    }
-  }
-
-  cleanup() {
-    this.clearTimeout();
-    this.seenTxHashes.clear();
-  }
-}
-
-async function fetchMarketData(input) {
   try {
-    let slug = null;
-    let conditionId = null;
+    const { eventTitle, markets, eventSlug } = await resolveInput(input);
+    if (!markets.length) return channel.send("❌ Marché introuvable.");
 
-    if (input.includes("polymarket.com")) {
-      const urlMatch = input.match(
-        /polymarket\.com\/(event|market)\/([^?&#]+)/
-      );
-      if (urlMatch) {
-        slug = urlMatch[2];
-        logToFile("INFO", "Extracted slug from URL", { url: input, slug });
-      }
-    } else if (input.startsWith("0x")) {
-      conditionId = input;
-    } else {
-      slug = input;
-    }
+    const control = { running: true };
+    monitors.set(channel.id, control);
 
-    if (slug) {
-      const gammaUrl = `https://gamma-api.polymarket.com/events?slug=${encodeURIComponent(
-        slug
-      )}`;
-      logToFile("INFO", "Querying Gamma API", { gammaUrl });
+    await channel.send(
+      `⚡ **Mode Ultra-Performance** : ${markets.length} outcomes surveillés sur **${eventTitle}**`
+    );
 
-      const gammaResponse = await fetch(gammaUrl, {
-        headers: { accept: "application/json" },
-      });
+    let seenTrades = new Set();
+    let isReady = false;
+    // On ne notifie rien au premier cycle, mais on stocke tous les hashes vus
+    let firstPoll = true;
+    const initTimestamp = Date.now(); // Timestamp du démarrage pour ignorer tous les trades antérieurs
 
-      if (gammaResponse.ok) {
-        const events = await gammaResponse.json();
+    while (control.running) {
+      const startTime = Date.now();
 
-        if (
-          Array.isArray(events) &&
-          events.length > 0 &&
-          events[0].markets?.length > 0
-        ) {
-          const event = events[0];
-          const markets = event.markets;
-          const eventTitle = event.title || "Unknown Event";
+      try {
+        // EXÉCUTION PARALLÈLE : On lance toutes les requêtes en même temps
+        const results = await Promise.all(
+          markets.map(async (market) => {
+            try {
+              const res = await fetch(
+                `https://data-api.polymarket.com/trades?market=${market.conditionId}&limit=${TRADE_LIMIT}`,
+                {
+                  headers: { "User-Agent": "Mozilla/5.0" },
+                }
+              );
+              const trades = res.ok ? await res.json() : [];
+              // Ajouter les infos du market à chaque trade
+              return trades.map((t) => ({ ...t, marketData: market }));
+            } catch (e) {
+              return [];
+            }
+          })
+        );
 
-          // Ajouter le titre de l'event à chaque market
-          markets.forEach((market) => {
-            market.eventTitle = eventTitle;
-          });
+        // Traitement des résultats
+        const allTrades = results
+          .flat()
+          .sort((a, b) => a.timestamp - b.timestamp);
 
-          logToFile("INFO", "Found markets via Gamma", {
+        for (const trade of allTrades) {
+          const tid = trade.transactionHash;
+
+          // IGNORER si pas de hash (sinon bug de duplication)
+          if (!tid) {
+            logToFile("WARN", "Trade sans transactionHash ignoré", {
+              trade: JSON.stringify(trade).substring(0, 100),
+            });
+            continue;
+          }
+
+          const price = parseFloat(trade.price);
+          const amount = parseFloat(trade.size) * price;
+          let tradeTs = Number(trade.timestamp || trade.createdAt || 0);
+          if (tradeTs && tradeTs < 1e12) tradeTs = tradeTs * 1000;
+
+          // Premier cycle : on stocke tous les hashes vus, mais on ne notifie rien
+          if (firstPoll) {
+            seenTrades.add(tid);
+            continue;
+          }
+
+          // Cycles suivants : on notifie tout trade jamais vu ET postérieur à l'heure de démarrage
+          if (!seenTrades.has(tid)) {
+            seenTrades.add(tid);
+
+            if (isReady && tradeTs >= initTimestamp) {
+              if (
+                amount >= MIN_USD &&
+                price >= MIN_PRICE &&
+                price <= MAX_PRICE
+              ) {
+                await sendEmbed(channel, trade, eventTitle, eventSlug);
+              }
+            }
+          }
+        }
+        if (firstPoll) {
+          firstPoll = false;
+          logToFile(
+            "INFO",
+            "Premier poll : tous les hashes stockés, aucune notif envoyée",
+            {
+              eventTitle,
+              tradesInitial: allTrades.length,
+            }
+          );
+        }
+
+        if (!isReady) {
+          isReady = true;
+          logToFile("INFO", "Initialisation terminée", {
             eventTitle,
-            marketsCount: markets.length,
-            conditionIds: markets.map((m) => m.conditionId).slice(0, 3),
+            tradesCached: seenTrades.size,
           });
-          return markets; // Retourner tous les markets
         }
+
+        // Gestion RAM (Garder les 1000 derniers hashs)
+        if (seenTrades.size > 2000) {
+          const array = Array.from(seenTrades).slice(-1000);
+          seenTrades = new Set(array);
+          logToFile("DEBUG", "RAM nettoyée", {
+            kept: seenTrades.size,
+          });
+        }
+      } catch (err) {
+        logToFile("ERROR", "Erreur boucle", { msg: err.message });
       }
-    }
 
-    if (conditionId) {
-      const apiUrl = `https://data-api.polymarket.com/markets?conditionId=${conditionId}`;
-      logToFile("INFO", "Querying data-api", { apiUrl });
-
-      const response = await fetch(apiUrl, {
-        headers: { accept: "application/json" },
+      const duration = Date.now() - startTime;
+      logToFile("DEBUG", "Cycle terminé", {
+        duration: `${duration}ms`,
+        outcomes: markets.length,
       });
 
-      if (!response.ok) {
-        throw new Error(`Market API error: ${response.status}`);
-      }
-
-      const parsed = await response.json();
-      if (Array.isArray(parsed) && parsed.length > 0) {
-        return parsed[0];
-      }
+      // On ajuste la pause pour rester sur un rythme de POLL_INTERVAL
+      const waitTime = Math.max(0, POLL_INTERVAL - duration);
+      await new Promise((r) => setTimeout(r, waitTime));
     }
-
-    throw new Error(`No market found for: ${input}`);
-  } catch (error) {
-    logToFile("ERROR", "fetchMarketData failed", {
-      input,
-      error: error.message,
-    });
-    throw error;
+  } catch (fatal) {
+    logToFile("ERROR", "Erreur fatale", { msg: fatal.message });
+    monitors.delete(channel.id);
   }
 }
 
-async function fetchMarketActivity(conditionId, limit = TRADE_FETCH_LIMIT) {
-  try {
-    const apiUrl = `https://data-api.polymarket.com/trades?market=${conditionId}&limit=${limit}`;
+async function resolveInput(input) {
+  let slug = input;
+  if (input.includes("polymarket.com")) {
+    const match = input.match(/\/(event|market)\/([^?&#]+)/);
+    slug = match ? match[2] : input;
+  }
 
-    logToFile("INFO", "Fetching market trades", { conditionId, apiUrl });
+  // On utilise Gamma pour avoir tous les marchés d'un coup
+  const r = await fetch(`https://gamma-api.polymarket.com/events?slug=${slug}`);
+  const d = await r.json();
 
-    const response = await fetch(apiUrl, {
-      headers: { accept: "application/json" },
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      logToFile("ERROR", "Trades API error", {
-        status: response.status,
-        body: errorText.substring(0, 200),
-      });
-      return [];
-    }
-
-    const parsed = await response.json();
-
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
-
-    logToFile("INFO", "Trades fetched", { count: parsed.length });
-
-    return parsed.map((trade) => ({
-      ...trade,
-      type: "TRADE",
-      conditionId: conditionId,
+  if (d && d[0]) {
+    const event = d[0];
+    const markets = event.markets.map((m) => ({
+      conditionId: m.conditionId,
+      question: m.question || m.groupItemTitle,
+      eventTitle: event.title,
     }));
-  } catch (error) {
-    logToFile("ERROR", "fetchMarketActivity failed", {
-      conditionId,
-      error: error.message,
-    });
-    return [];
-  }
-}
-
-async function pollMarketOnce(marketKey) {
-  const state = activeMarkets.get(marketKey);
-
-  if (!state) return;
-
-  try {
-    // Itérer sur tous les conditionIds de l'event
-    for (const conditionId of state.conditionIds) {
-      const marketData = Array.isArray(state.lastMarketData)
-        ? state.lastMarketData.find((m) => m.conditionId === conditionId)
-        : state.lastMarketData;
-
-      if (!marketData) {
-        logToFile("WARN", "No market data for conditionId", {
-          conditionId: conditionId.substring(0, 10),
-        });
-        continue;
-      }
-
-      const activities = await fetchMarketActivity(conditionId);
-
-      const trades = activities.filter(
-        (item) => item?.type === "TRADE" && item?.transactionHash
-      );
-
-      if (!state.isInitialized) {
-        trades.forEach((trade) => state.addSeenTx(trade.transactionHash));
-        continue;
-      }
-
-      const newTrades = trades.filter(
-        (trade) => !state.hasSeenTx(trade.transactionHash)
-      );
-
-      logToFile("DEBUG", "Trade filtering", {
-        conditionId: conditionId.substring(0, 10),
-        totalTrades: trades.length,
-        newTrades: newTrades.length,
-        seenCount: state.seenTxHashes.size,
-      });
-
-      if (newTrades.length > 0 && state.channel?.isTextBased()) {
-        for (const trade of newTrades.reverse()) {
-          // Marquer comme vu IMMÉDIATEMENT pour éviter les duplicatas
-          state.addSeenTx(trade.transactionHash);
-
-          // Calculer le montant du trade
-          const now = Date.now();
-          const tradeTime = new Date(
-            trade.createdAt || trade.timestamp
-          ).getTime();
-          const shares = parseFloat(trade.size || 0);
-          const pricePerShare = parseFloat(trade.price || 0);
-          const totalAmount = shares * pricePerShare;
-
-          // Filtrer: ne garder que les trades >= MIN_TRADE_AMOUNT_USD
-          if (totalAmount < MIN_TRADE_AMOUNT_USD) {
-            logToFile("DEBUG", "Trade ignored (too small)", {
-              transactionHash: trade.transactionHash.substring(0, 10),
-              amount: totalAmount.toFixed(2),
-              minRequired: MIN_TRADE_AMOUNT_USD,
-            });
-            continue;
-          }
-
-          // Filtrer: ignorer les arbitrages (prix < 5¢ ou > 95¢)
-          if (pricePerShare < MIN_PRICE || pricePerShare > MAX_PRICE) {
-            logToFile("DEBUG", "Trade ignored (arbitrage price)", {
-              transactionHash: trade.transactionHash.substring(0, 10),
-              price: (pricePerShare * 100).toFixed(1) + "¢",
-              reason: pricePerShare < MIN_PRICE ? "too low" : "too high",
-            });
-            continue;
-          }
-
-          const latencyMs = now - tradeTime;
-
-          logToFile("INFO", "New trade detected", {
-            conditionId: conditionId.substring(0, 10),
-            transactionHash: trade.transactionHash.substring(0, 10),
-            fullTxHash: trade.transactionHash,
-            tradeTime: new Date(tradeTime).toISOString(),
-            detectedTime: new Date(now).toISOString(),
-            latencySeconds: (latencyMs / 1000).toFixed(1),
-            amount: totalAmount.toFixed(2),
-            trader: trade.name || trade.pseudonym,
-          });
-
-          await sendMarketTradeEmbed(state.channel, marketData, trade);
-        }
-      }
-    }
-
-    // Marquer comme initialisé après la première boucle complète
-    if (!state.isInitialized) {
-      state.isInitialized = true;
-    }
-
-    state.lastPollTime = Date.now();
-  } catch (error) {
-    logToFile("ERROR", "Error in market polling", {
-      error: error.message,
-      marketKey,
-    });
-  }
-}
-
-async function runMarketPollLoop(marketKey) {
-  await pollMarketOnce(marketKey);
-
-  const state = activeMarkets.get(marketKey);
-  if (state) {
-    state.pollTimeout = setTimeout(
-      () => runMarketPollLoop(marketKey),
-      state.pollInterval
-    );
-  }
-}
-
-async function sendMarketTradeEmbed(channel, marketData, trade) {
-  try {
-    const side = String(trade.side).toUpperCase();
-    const marketLink = marketData.eventSlug
-      ? `https://polymarket.com/event/${marketData.eventSlug}`
-      : null;
-
-    // Titre de l'event parent
-    const eventTitle = marketData.eventTitle || "Unknown Event";
-
-    // Titre du market spécifique
-    const marketTitle =
-      marketData.question || marketData.title || "Unknown Market";
-
-    // Log du trade pour debug avec les bons champs
-    logToFile("DEBUG", "Trade data", {
-      proxyWallet: trade.proxyWallet,
-      pseudonym: trade.pseudonym,
-      name: trade.name,
-      size: trade.size,
-      price: trade.price,
-      outcome: trade.outcome,
-      side: trade.side,
-    });
-
-    // Calculer le montant correct : shares * prix
-    const shares = parseFloat(trade.size || 0);
-    const pricePerShare = parseFloat(trade.price || 0);
-    const totalAmount = shares * pricePerShare;
-
-    const embed = {
-      title: `${side === "BUY" ? "🟢" : "🔴"} ${side} Trade Detected`,
-      color: side === "BUY" ? 0x00aa00 : 0xaa0000,
-      fields: [
-        {
-          name: "Event",
-          value: marketLink ? `[${eventTitle}](${marketLink})` : eventTitle,
-          inline: false,
-        },
-        {
-          name: "Market",
-          value: marketTitle,
-          inline: false,
-        },
-        {
-          name: "Outcome",
-          value: trade.outcome || "Unknown",
-          inline: true,
-        },
-        {
-          name: "Price",
-          value: `${(pricePerShare * 100).toFixed(1)}¢`,
-          inline: true,
-        },
-        {
-          name: "Size",
-          value: `${shares.toFixed(0)} shares ($${totalAmount.toFixed(2)})`,
-          inline: true,
-        },
-      ],
-      timestamp: new Date().toISOString(),
+    return {
+      eventTitle: event.title,
+      eventSlug: event.slug,
+      markets: markets,
     };
-
-    // Afficher le wallet et le nom Polymarket (utiliser les bons champs de l'API)
-    const walletAddress = trade.proxyWallet || trade.user || trade.makerAddress;
-    if (walletAddress) {
-      const shortWallet = `${walletAddress.substring(
-        0,
-        6
-      )}...${walletAddress.substring(walletAddress.length - 4)}`;
-      // name = vrai username, pseudonym = nom auto-généré (Nimble-Bidet, etc)
-      const username = trade.name || trade.pseudonym || "Unknown";
-
-      embed.fields.push({
-        name: "Trader",
-        value: `👤 **${username}**\n🔗 [\`${shortWallet}\`](https://polymarket.com/profile/${walletAddress})`,
-        inline: false,
-      });
-    }
-
-    await channel.send({ embeds: [embed] });
-  } catch (error) {
-    logToFile("ERROR", "Failed to send trade embed", { error: error.message });
-  }
-}
-
-async function startMarketPolling(
-  channel,
-  input,
-  pollIntervalMs = POLL_INTERVAL_MS
-) {
-  const channelId = channel.id;
-
-  if (activeMarkets.has(channelId)) {
-    await channel.send(
-      "⚠️ Already monitoring a market in this channel. Use `!stopmarket` first."
-    );
-    return;
   }
 
-  if (!input) {
-    await channel.send(
-      "❌ Please provide a market identifier.\\n\\n" +
-        "**Options:**\\n" +
-        "• Full URL: `!startmarket https://polymarket.com/event/...`\\n" +
-        "• Event slug: `!startmarket elon-musk-tweets`\\n" +
-        "• Condition ID: `!startmarket 0x...`"
-    );
-    return;
-  }
-
-  try {
-    await channel.send("🔍 Looking up market...");
-    const marketsData = await fetchMarketData(input);
-
-    if (
-      !marketsData ||
-      (Array.isArray(marketsData) && marketsData.length === 0)
-    ) {
-      await channel.send(`❌ Market not found for: ${input}`);
-      return;
-    }
-
-    // Normaliser en array
-    const markets = Array.isArray(marketsData) ? marketsData : [marketsData];
-
-    // Extraire tous les conditionIds
-    const conditionIds = markets
-      .filter((m) => m && m.conditionId)
-      .map((m) => m.conditionId);
-
-    if (conditionIds.length === 0) {
-      await channel.send("❌ No valid condition IDs found");
-      return;
-    }
-
-    const firstMarket = markets[0];
-    const eventTitle = firstMarket.eventTitle || "Unknown Event";
-    const marketLink = firstMarket.eventSlug
-      ? `https://polymarket.com/event/${firstMarket.eventSlug}`
-      : null;
-
-    // Utiliser eventSlug comme clé pour regrouper tous les outcomes
-    const eventSlug = firstMarket.eventSlug || conditionIds[0];
-    const marketKey = `${channelId}-${eventSlug}`;
-
-    const state = new MarketState(channel, conditionIds, pollIntervalMs);
-    state.lastMarketData = markets;
-    activeMarkets.set(marketKey, state);
-
-    await channel.send({
-      embeds: [
+  // Fallback ConditionId unique
+  if (input.startsWith("0x")) {
+    return {
+      eventTitle: "Marché Unique",
+      markets: [
         {
-          title: "✅ Market Monitoring Started",
-          color: 0x00aa00,
-          fields: [
-            {
-              name: "Event",
-              value: marketLink ? `[${eventTitle}](${marketLink})` : eventTitle,
-              inline: false,
-            },
-            {
-              name: "Outcomes",
-              value: `${conditionIds.length} outcome(s) monitored`,
-              inline: false,
-            },
-          ],
-          description: `Monitoring trades every ${
-            pollIntervalMs / 1000
-          } seconds in one optimized loop.\\n\\n📊 Events tracked: ${
-            activeMarkets.size
-          }`,
-          timestamp: new Date().toISOString(),
+          conditionId: input,
+          question: "Unknown Market",
+          eventTitle: "Marché Unique",
         },
       ],
-    });
+      eventSlug: null,
+    };
+  }
 
-    logToFile("INFO", "Market monitoring started", {
-      input,
-      eventTitle,
-      outcomesCount: conditionIds.length,
-      channelId,
-      activeMarketsCount: activeMarkets.size,
-    });
+  return { eventTitle: "", markets: [], eventSlug: null };
+}
 
-    await runMarketPollLoop(marketKey);
-  } catch (error) {
-    logToFile("ERROR", "Failed to start market monitoring", {
-      error: error.message,
-      input,
-      channelId,
-    });
+async function sendEmbed(channel, trade, eventTitle, eventSlug) {
+  const side = String(trade.side).toUpperCase();
+  const shares = parseFloat(trade.size || 0);
+  const pricePerShare = parseFloat(trade.price || 0);
+  const totalAmount = shares * pricePerShare;
 
-    await channel.send(
-      `❌ Failed to start market monitoring: ${error.message}`
-    );
-    activeMarkets.delete(channelId);
+  const marketLink = eventSlug
+    ? `https://polymarket.com/event/${eventSlug}`
+    : null;
+
+  const marketTitle = trade.marketData?.question || "Unknown Market";
+
+  // L'API peut retourner le wallet dans plusieurs champs
+  const walletAddress = trade.proxyWallet || trade.user || trade.makerAddress;
+  const username = trade.name || trade.pseudonym || "Unknown";
+
+  const tradeTime = trade.timestamp || trade.createdAt;
+  let tradeDateStr = "?";
+  if (tradeTime) {
+    let ts = Number(tradeTime);
+    if (ts < 1e12) ts = ts * 1000; // seconds → ms
+    const d = new Date(ts);
+    tradeDateStr = d.toLocaleString("fr-FR", { hour12: false });
+  }
+
+  const embed = {
+    title: `${side === "BUY" ? "🟢" : "🔴"} ${side} Trade Detected`,
+    color: side === "BUY" ? 0x00aa00 : 0xaa0000,
+    fields: [
+      {
+        name: "Event",
+        value: marketLink ? `[${eventTitle}](${marketLink})` : eventTitle,
+        inline: false,
+      },
+      {
+        name: "Market",
+        value: marketTitle,
+        inline: false,
+      },
+      {
+        name: "Outcome",
+        value: trade.outcome || "Unknown",
+        inline: true,
+      },
+      {
+        name: "Price",
+        value: `${(pricePerShare * 100).toFixed(1)}¢`,
+        inline: true,
+      },
+      {
+        name: "Size",
+        value: `${shares.toFixed(0)} shares ($${totalAmount.toFixed(2)})`,
+        inline: true,
+      },
+      {
+        name: "Heure",
+        value: tradeDateStr,
+        inline: true,
+      },
+    ],
+    timestamp: new Date().toISOString(),
+  };
+
+  // Ajouter le trader si disponible
+  if (walletAddress) {
+    const shortWallet = `${walletAddress.substring(
+      0,
+      6
+    )}...${walletAddress.substring(walletAddress.length - 4)}`;
+    embed.fields.push({
+      name: "Trader",
+      value: `👤 **${username}**\n🔗 [\`${shortWallet}\`](https://polymarket.com/profile/${walletAddress})`,
+      inline: false,
+    });
+  }
+
+  await channel.send({ embeds: [embed] }).catch(() => {});
+}
+
+function stopMarketPolling(channel) {
+  if (monitors.has(channel.id)) {
+    monitors.get(channel.id).running = false;
+    monitors.delete(channel.id);
+    channel.send("🛑 Surveillance arrêtée.");
   }
 }
 
-async function stopMarketPolling(channel) {
-  const channelId = channel.id;
-
-  // Trouver toutes les clés qui commencent par channelId
-  const marketKeys = Array.from(activeMarkets.keys()).filter((key) =>
-    key.startsWith(`${channelId}-`)
-  );
-
-  if (marketKeys.length === 0) {
-    await channel.send("⚠️ No market monitoring in this channel.");
-    return;
-  }
-
-  // Nettoyer tous les états
-  marketKeys.forEach((key) => {
-    const state = activeMarkets.get(key);
-    if (state) {
-      state.cleanup();
-      activeMarkets.delete(key);
-    }
-  });
-
-  await channel.send(
-    `✅ Stopped monitoring.\\n\\n📊 Events tracked: ${activeMarkets.size}`
-  );
-
-  logToFile("INFO", "Market monitoring stopped", {
-    channelId,
-    stoppedCount: marketKeys.length,
-    activeMarketsCount: activeMarkets.size,
-  });
-}
-
-function getIsPollingMarket() {
-  return activeMarkets.size > 0;
-}
-
-function getActiveMarketChannel() {
-  const firstState = activeMarkets.values().next().value;
-  return firstState ? firstState.channel : null;
-}
-
-function getCurrentMarketId() {
-  const firstState = activeMarkets.values().next().value;
-  return firstState ? firstState.conditionId : null;
-}
-
-module.exports = {
-  startMarketPolling,
-  stopMarketPolling,
-  getIsPollingMarket,
-  getActiveMarketChannel,
-  getCurrentMarketId,
-};
+module.exports = { startMarketPolling, stopMarketPolling };

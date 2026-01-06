@@ -42,6 +42,9 @@ Discord bot that tracks Polymarket wallet activity and can automatically copy tr
 - `!start` - Start monitoring default wallet
 - `!start <address>` - Monitor specific wallet
 - `!stop` - Stop monitoring
+- `!startmarket <linkurl>` - Start monitoring a Polymarket event or market (min_usd=1 by default)
+- `!startmarket <min_usd> <linkurl>` - Start monitoring with a custom minimum USD filter (ex: `!startmarket 200 <linkurl>`)
+- `!stopmarket` - Stop monitoring all markets
 - `!buy <tokenId> <price> <size>` - Place buy order
 - `!sell <tokenId> <price> <size>` - Place sell order
 - `!balance` - Check USDC balance
