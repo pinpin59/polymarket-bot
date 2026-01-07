@@ -1,31 +1,78 @@
+// Multi-channel support: Map<channelId, { channel, wallet, isInitialized, seenHashes: Set }>
+const channelStates = new Map();
+
+// Legacy global state (deprecated)
 let isPolling = false;
 let pollTimeout = null;
 let activeChannel = null;
 let currentWallet = null;
-let isInitialized = false;
-const seenHashes = new Set();
 
+// Channel management
+function getChannelState(channelId) {
+  return channelStates.get(String(channelId));
+}
+
+function getAllChannels() {
+  return Array.from(channelStates.values());
+}
+
+function startChannelPolling(channel, wallet) {
+  const channelId = String(channel.id);
+  channelStates.set(channelId, {
+    channel,
+    wallet,
+    isInitialized: false,
+    seenHashes: new Set(),
+  });
+}
+
+function stopChannelPolling(channelId) {
+  channelStates.delete(String(channelId));
+}
+
+function isChannelPolling(channelId) {
+  return channelStates.has(String(channelId));
+}
+
+function getChannelWallet(channelId) {
+  const state = channelStates.get(String(channelId));
+  return state ? state.wallet : null;
+}
+
+function isChannelInitialized(channelId) {
+  const state = channelStates.get(String(channelId));
+  return state ? state.isInitialized : false;
+}
+
+function setChannelInitialized(channelId, value) {
+  const state = channelStates.get(String(channelId));
+  if (state) {
+    state.isInitialized = value;
+  }
+}
+
+function hasChannelSeenHash(channelId, hash) {
+  const state = channelStates.get(String(channelId));
+  return state ? state.seenHashes.has(hash) : false;
+}
+
+function addChannelSeenHash(channelId, hash) {
+  const state = channelStates.get(String(channelId));
+  if (state) {
+    state.seenHashes.add(hash);
+  }
+}
+
+// Legacy functions for backward compatibility
 function getPollingState() {
   return {
-    isPolling,
-    pollTimeout,
-    activeChannel,
-    currentWallet,
-    isInitialized,
-    seenHashes: new Set(seenHashes),
+    isPolling: channelStates.size > 0,
+    activeChannels: channelStates.size,
   };
 }
 
 function setPollingState(state) {
-  isPolling = state.isPolling;
-  pollTimeout = state.pollTimeout;
-  activeChannel = state.activeChannel;
-  currentWallet = state.currentWallet;
-  isInitialized = state.isInitialized;
-  if (state.seenHashes) {
-    seenHashes.clear();
-    state.seenHashes.forEach((hash) => seenHashes.add(hash));
-  }
+  // Deprecated
 }
 
 function clearPollTimeout() {
@@ -56,7 +103,7 @@ function setCurrentWallet(wallet) {
 }
 
 function getIsPolling() {
-  return isPolling;
+  return channelStates.size > 0;
 }
 
 function setIsPolling(value) {
@@ -64,26 +111,38 @@ function setIsPolling(value) {
 }
 
 function getIsInitialized() {
-  return isInitialized;
+  return false;
 }
 
 function setIsInitialized(value) {
-  isInitialized = value;
+  // Deprecated
 }
 
 function hasSeenHash(hash) {
-  return seenHashes.has(hash);
+  return false;
 }
 
 function addSeenHash(hash) {
-  seenHashes.add(hash);
+  // Deprecated
 }
 
 function clearSeenHashes() {
-  seenHashes.clear();
+  // Deprecated
 }
 
 module.exports = {
+  // Multi-channel
+  getChannelState,
+  getAllChannels,
+  startChannelPolling,
+  stopChannelPolling,
+  isChannelPolling,
+  getChannelWallet,
+  isChannelInitialized,
+  setChannelInitialized,
+  hasChannelSeenHash,
+  addChannelSeenHash,
+  // Legacy
   getPollingState,
   setPollingState,
   clearPollTimeout,

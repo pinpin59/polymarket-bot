@@ -2,10 +2,10 @@ const fetch = require("node-fetch");
 const { logToFile } = require("../utils/logger");
 
 const POLL_INTERVAL = 3000;
-const MIN_USD = 1;
+const MIN_USD = 100;
 const MIN_PRICE = 0.05;
 const MAX_PRICE = 0.95;
-const TRADE_LIMIT = 100;
+const TRADE_LIMIT = 1000;
 const monitors = new Map();
 
 async function startMarketPolling(channel, input) {

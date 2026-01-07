@@ -39,10 +39,37 @@ async function pollOnce(
   trackedPositions
 ) {
   try {
-    if (!pollingState.getActiveChannel()) {
+    const channels = pollingState.getAllChannels();
+    if (channels.length === 0) {
       return;
     }
 
+    for (const channelState of channels) {
+      await pollChannel(
+        channelState,
+        clobClient,
+        clobClientReady,
+        orderbookWS,
+        trackedPositions
+      );
+    }
+  } catch (error) {
+    logToFile("ERROR", "Error in pollOnce", { error: error.message });
+    console.error("Error in pollOnce:", error);
+  }
+}
+
+async function pollChannel(
+  channelState,
+  clobClient,
+  clobClientReady,
+  orderbookWS,
+  trackedPositions
+) {
+  const { channel, wallet } = channelState;
+  const channelId = String(channel.id);
+
+  try {
     if (STOP_LOSS_ENABLED && !PAPER_TRADING_ENABLED && orderbookWS) {
       const {
         getAllStopLossPositions,
@@ -50,15 +77,13 @@ async function pollOnce(
       } = require("./positions");
       await cleanup.cleanupHourlyEvents(
         orderbookWS,
-        pollingState.getCurrentWallet(),
+        wallet,
         getAllStopLossPositions,
         deleteStopLossPosition
       );
     }
 
-    const activities = await fetchLatestActivity(
-      pollingState.getCurrentWallet()
-    );
+    const activities = await fetchLatestActivity(wallet);
 
     const trades = SEND_TRADES_ONLY
       ? activities.filter(
@@ -75,32 +100,32 @@ async function pollOnce(
               String(item?.side).toUpperCase() === "SELL")
         );
 
-    if (!pollingState.getIsInitialized()) {
+    if (!pollingState.isChannelInitialized(channelId)) {
       trades.forEach((trade) => {
-        pollingState.addSeenHash(trade.transactionHash);
+        pollingState.addChannelSeenHash(channelId, trade.transactionHash);
       });
-      pollingState.setIsInitialized(true);
+      pollingState.setChannelInitialized(channelId, true);
       return;
     }
 
     const newTrades = trades.filter(
-      (trade) => !pollingState.hasSeenHash(trade.transactionHash)
+      (trade) =>
+        !pollingState.hasChannelSeenHash(channelId, trade.transactionHash)
     );
 
     if (newTrades.length === 0) {
       return;
     }
 
-    const activeChannel = pollingState.getActiveChannel();
-    if (!activeChannel?.isTextBased()) {
-      console.error("Active channel is missing or not text-based.");
+    if (!channel?.isTextBased()) {
+      console.error("Channel is missing or not text-based.");
       return;
     }
 
     const paperTradingState = getPaperTradingState();
 
     for (const trade of newTrades.reverse()) {
-      pollingState.addSeenHash(trade.transactionHash);
+      pollingState.addChannelSeenHash(channelId, trade.transactionHash);
 
       const {
         title,
@@ -204,9 +229,27 @@ async function pollOnce(
         });
       }
 
+      // Ajout du champ Trader
+      const traderName = trade.name || trade.pseudonym || null;
+      const traderAddress = trade.proxyWallet || null;
+
+      if (traderAddress) {
+        const shortWallet = `${traderAddress.substring(
+          0,
+          6
+        )}...${traderAddress.substring(traderAddress.length - 4)}`;
+        embed.fields.push({
+          name: "Trader",
+          value: `👤 **${
+            traderName || "Unknown"
+          }**\n🔗 [View profile](https://polymarket.com/profile/${traderAddress})\n\`${shortWallet}\``,
+          inline: false,
+        });
+      }
+
       try {
         if (SEND_ACTIVITY_HISTORY) {
-          await activeChannel.send({
+          await channel.send({
             content: mention || undefined,
             embeds: [embed],
           });
@@ -328,8 +371,8 @@ async function pollOnce(
               clobClient,
               clobClientReady,
               orderbookWS,
-              pollingState.getActiveChannel(),
-              pollingState.getCurrentWallet()
+              channel,
+              wallet
             );
           } catch (tradeError) {
             logToFile("ERROR", "Auto-trade error", {
@@ -339,7 +382,7 @@ async function pollOnce(
               tokenId: conditionId,
               price,
             });
-            await activeChannel.send({
+            await channel.send({
               embeds: [
                 discordEmbeds.createErrorEmbed(
                   "⚠️ Auto-trade Failed",
@@ -522,24 +565,14 @@ async function startPolling(
   provider,
   signer
 ) {
-  if (pollingState.getIsPolling()) {
-    const activeChannel = pollingState.getActiveChannel();
-    if (activeChannel?.id === channel.id) {
-      await channel.send("Polling is already running in this channel.");
-      return;
-    } else {
-      await channel.send(
-        "Polling is already running in another channel. Please stop it first."
-      );
-      return;
-    }
+  const channelId = String(channel.id);
+
+  if (pollingState.isChannelPolling(channelId)) {
+    await channel.send("Polling is already running in this channel.");
+    return;
   }
 
-  pollingState.setCurrentWallet(walletToUse);
-  pollingState.setActiveChannel(channel);
-  pollingState.setIsPolling(true);
-  pollingState.setIsInitialized(false);
-  pollingState.clearSeenHashes();
+  pollingState.startChannelPolling(channel, walletToUse);
 
   if (orderbookWS && STOP_LOSS_ENABLED && !PAPER_TRADING_ENABLED) {
     const { getClobClient } = require("./positions");
@@ -566,6 +599,18 @@ async function startPolling(
   await channel.send(
     `Started monitoring wallet: \`${walletDisplay}\`\nPolling interval: ${POLL_INTERVAL_MS}ms`
   );
+
+  // Start polling loop if not already running
+  if (pollingState.getAllChannels().length === 1) {
+    await runPollLoop(
+      clobClient,
+      clobClientReady,
+      orderbookWS,
+      trackedPositions,
+      provider,
+      signer
+    );
+  }
 
   if (MAX_BET_AMOUNT_PER_MARKET_USD > 0 && clobClientReady) {
     try {
@@ -627,35 +672,18 @@ async function startPolling(
       });
     }
   }
-
-  await runPollLoop(
-    clobClient,
-    clobClientReady,
-    orderbookWS,
-    trackedPositions,
-    provider,
-    signer
-  );
 }
 
 async function stopPolling(channel) {
-  if (!pollingState.getIsPolling()) {
-    await channel.send("Polling is not currently running.");
+  const channelId = String(channel.id);
+
+  if (!pollingState.isChannelPolling(channelId)) {
+    await channel.send("Polling is not currently running in this channel.");
     return;
   }
 
-  const activeChannel = pollingState.getActiveChannel();
-  if (activeChannel?.id && activeChannel.id !== channel.id) {
-    await channel.send(
-      "Polling is running in a different channel. Please stop it from that channel."
-    );
-    return;
-  }
-
-  pollingState.clearPollTimeout();
-  pollingState.setIsPolling(false);
-  pollingState.setActiveChannel(null);
-  await channel.send("Stopped Polymarket monitoring.");
+  pollingState.stopChannelPolling(channelId);
+  await channel.send("Stopped Polymarket monitoring in this channel.");
 }
 
 module.exports = {
